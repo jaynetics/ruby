@@ -3394,6 +3394,7 @@ setup_subexp_call(Node* node, ScanEnv* env)
 #define IN_CALL         (1<<4)
 #define IN_RECCALL      (1<<5)
 #define IN_LOOK_BEHIND  (1<<6)
+#define IN_CAPTURE_DEP  (1<<7)
 
 /* divide different length alternatives in look-behind.
   (?<=A|B) ==> (?<=A)|(?<=B)
@@ -3988,6 +3989,69 @@ setup_comb_exp_check(Node* node, int state, ScanEnv* env)
 }
 #endif
 
+/* Choices and assertions may depend on captures set by earlier iterations. */
+static int
+has_capture_dependency(Node* node)
+{
+  switch (NTYPE(node)) {
+  case NT_BREF:
+#ifdef USE_SUBEXP_CALL
+  case NT_CALL:
+#endif
+    return 1;
+  case NT_ENCLOSE:
+    if (NENCLOSE(node)->type == ENCLOSE_CONDITION ||
+        NENCLOSE(node)->type == ENCLOSE_ABSENT)
+      return 1;
+    return has_capture_dependency(NENCLOSE(node)->target);
+  case NT_LIST:
+  case NT_ALT:
+    do {
+      if (has_capture_dependency(NCAR(node))) return 1;
+    } while ((node = NCDR(node)) != 0);
+    return 0;
+  case NT_QTFR:
+    return has_capture_dependency(NQTFR(node)->target);
+  case NT_ANCHOR:
+    return NANCHOR(node)->target != 0 &&
+           has_capture_dependency(NANCHOR(node)->target);
+  default:
+    return 0;
+  }
+}
+
+/* Match only zero-width sequences. With capture dependencies, allow only
+ * unconditional captures so that collapsing repetitions preserves their state.
+ */
+static int
+is_empty_capture_sequence(Node* node, int capture_dependent)
+{
+  switch (NTYPE(node)) {
+  case NT_STR:
+    return NSTRING_LEN(node) == 0;
+  case NT_ENCLOSE:
+    if (capture_dependent && NENCLOSE(node)->type != ENCLOSE_MEMORY)
+      return 0;
+    return is_empty_capture_sequence(NENCLOSE(node)->target, capture_dependent);
+  case NT_ALT:
+    if (capture_dependent) return 0;
+    /* fall through */
+  case NT_LIST:
+    do {
+      if (!is_empty_capture_sequence(NCAR(node), capture_dependent)) return 0;
+    } while ((node = NCDR(node)) != 0);
+    return 1;
+  case NT_ANCHOR:
+    return !capture_dependent;
+  case NT_QTFR:
+    return NQTFR(node)->lower > 0 &&
+           NQTFR(node)->lower == NQTFR(node)->upper &&
+           is_empty_capture_sequence(NQTFR(node)->target, capture_dependent);
+  default:
+    return 0;
+  }
+}
+
 /* setup_tree does the following work.
  1. check empty loop. (set qn->target_empty_info)
  2. expand ignore-case in char class.
@@ -4104,6 +4168,14 @@ restart:
         state |= IN_VAR_REPEAT;
       r = setup_tree(target, reg, state, env);
       if (r) break;
+
+      if (reg->num_call == 0 && !IS_REPEAT_INFINITE(qn->upper) &&
+          qn->upper > 1 &&
+          is_empty_capture_sequence(qn->target, (state & IN_CAPTURE_DEP) != 0)) {
+        if (qn->lower > 0) qn->lower = 1;
+        qn->upper = 1;
+        if (qn->lower == 1) qn->greedy = 1;
+      }
 
       /* expand string */
 #define EXPAND_STRING_MAX_LENGTH  100
@@ -5921,7 +5993,9 @@ onig_compile(regex_t* reg, const UChar* pattern, const UChar* pattern_end,
     reg->num_call = 0;
 #endif
 
-  r = setup_tree(root, reg, 0, &scan_env);
+  r = setup_tree(root, reg,
+                 has_capture_dependency(root) ? IN_CAPTURE_DEP : 0,
+                 &scan_env);
   if (r != 0) goto err_unset;
 
 #ifdef ONIG_DEBUG_PARSE_TREE

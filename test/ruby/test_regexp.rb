@@ -26,6 +26,86 @@ class TestRegexp < Test::Unit::TestCase
     assert_match(/(a){2}z/, "aaz")
   end
 
+  def test_empty_capture_in_counted_repeat
+    [[0, 1], [1, 2], [2, 3], [20, 40]].each do |lower, upper|
+      ["", "?"].each do |lazy|
+        re = Regexp.new("\\A(?:(){#{lower},#{upper}}#{lazy}a)+\\z")
+        ["a", "aa", "aaa"].each do |str|
+          match = re.match(str)
+          assert_not_nil(match, "[Bug #22429] #{re.inspect} #{str.inspect}")
+          if lower == 0 && lazy == "?"
+            assert_equal([str, nil], match.to_a)
+            assert_equal([nil, nil], match.offset(1))
+          else
+            assert_equal([str, ""], match.to_a)
+            assert_equal([str.size - 1, str.size - 1], match.offset(1))
+          end
+          assert_equal(true, re.match?(str))
+        end
+        assert_equal(false, re.match?("aab"))
+      end
+    end
+  end
+
+  def test_zero_width_group_in_counted_repeat
+    {
+      '(())' => ['', ''],
+      '(?i:())' => [''],
+      '(?>())' => [''],
+      '(|)' => [''],
+      '(?:()|())' => ['', nil],
+      '((?=b))' => [''],
+      '((?!a))' => [''],
+      '((?<!a))' => [''],
+      '(?=(b))' => ['b'],
+    }.each do |body, captures|
+      ['{1,2}', '{1,2}?', '{2}', '{2,3}?'].each do |repeat|
+        re = Regexp.new("\\A(?:#{body}#{repeat}b)+\\z")
+        match = re.match('bb')
+        assert_not_nil(match, re.inspect)
+        assert_equal(['bb', *captures], match.to_a, re.inspect)
+        captures.each_with_index do |capture, i|
+          expected = capture ? [1, 1 + capture.size] : [nil, nil]
+          assert_equal(expected, match.offset(i + 1), re.inspect)
+        end
+        assert_equal(true, re.match?('bb'), re.inspect)
+        assert_equal(false, re.match?('bbc'), re.inspect)
+      end
+    end
+  end
+
+  def test_assertion_in_counted_repeat
+    [
+      [/\A(?:(\b){1,2}?b ){2}\z/, 'b b ', [2, 2]],
+      [/\A(?:a(\B){1,2}?b){2}\z/, 'abab', [3, 3]],
+      [/\A(?:b((?<=b)){1,2}?){2}\z/, 'bb', [2, 2]],
+    ].each do |re, string, offset|
+      match = re.match(string)
+      assert_not_nil(match, re.inspect)
+      assert_equal('', match[1], re.inspect)
+      assert_equal(offset, match.offset(1), re.inspect)
+    end
+    assert_equal(false, /\A(?=a){2}b\z/.match?('b'))
+    assert_equal(false, /\A(?!b){2}b\z/.match?('b'))
+    assert_equal(true, /\A(?=a){0,2}?b\z/.match?('b'))
+  end
+
+  def test_counted_zero_width_repeat_preserves_capture_dependencies
+    match = /\A(?:()|()){2}\1\2\z/.match('')
+    assert_not_nil(match)
+    assert_equal(['', '', ''], match.to_a)
+    assert_equal([0, 0], match.offset(1))
+    assert_equal([0, 0], match.offset(2))
+
+    match = /\A(?:(?(2)()|())){2}\z/.match('')
+    assert_not_nil(match)
+    assert_equal(['', '', ''], match.to_a)
+
+    assert_equal(['aa', 'a'], /\A(a?){2}\z/.match('aa').to_a)
+    assert_equal(['aa', 'a'], /\A(a|){2}\z/.match('aa').to_a)
+    assert_equal(true, /\A(?:(){1,2}?a)+\1\z/.match?('aa'))
+  end
+
   def test_ruby_dev_24643
     assert_nothing_raised("[ruby-dev:24643]") {
       /(?:(?:[a]*[a])?b)*a*$/ =~ "aabaaca"
